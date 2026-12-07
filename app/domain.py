@@ -66,6 +66,29 @@ class GatewayMinute:
 
 
 @dataclass(frozen=True)
+class ReviewBasisRecord:
+    """Re-review basis for one credential x gateway x issuance-window minute.
+
+    ``base_*`` is the exact count/revision the credential was granted on (the
+    starting point). ``rev_*`` is the highest *accepted, in-retention*
+    correction adopted for that same minute afterwards. The row is the
+    per-credential snapshot that keeps re-review possible even after the
+    live ``reports`` rows have been pruned.
+    """
+
+    release_id: str
+    gateway_id: str
+    minute_start: int
+    base_revision: int
+    base_requests: int
+    base_errors: int
+    rev_revision: int
+    rev_requests: int
+    rev_errors: int
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class Evaluation:
     ok: bool
     reason: str

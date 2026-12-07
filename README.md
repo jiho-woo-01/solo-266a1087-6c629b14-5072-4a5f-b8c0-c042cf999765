@@ -33,6 +33,17 @@ request and 5xx counts, and CI can only get a release credential once the last
   key is also stored, so credentials issued before a restart still verify.
 - **Credential** — `rc1_<HMAC-SHA256(release_id|issued_at)>`; verify with
   `POST /api/v1/credentials/verify`.
+- **Re-review basis** — every new credential additionally snapshots each
+  `(gateway, minute)` of its issuance window (counts *and* revision) in the
+  `review_basis` table, in the same transaction as the credential. A later
+  accepted, in-retention higher revision updates that basis for **every**
+  credential covering the shared minute, atomically with the report write.
+  Re-review therefore works even after the live `reports` rows are pruned or
+  the process restarts. Expired supplements (minutes past
+  `REPORT_RETENTION_HOURS`) and unaccepted (equal/older) revisions never move
+  the basis. Credentials issued before this feature have no basis and are
+  reported separately as missing review data; their credentials still query
+  and verify exactly as before.
 
 ## Run with Docker Compose
 
@@ -129,6 +140,122 @@ Full runnable walkthrough (reports, grant, replay, lookup, verify):
 python examples/e2e_demo.py http://localhost:8000
 ```
 
+## Re-review after minute-report corrections
+
+After gateways correct minute reports with higher revisions, the on-call
+operator uses the review API to find **already granted** releases that must be
+re-evaluated. Recomputation always uses the window and `MAX_ERROR_RATIO`
+threshold **recorded on the credential at issuance** — the window never slides
+and a later configuration change does not rewrite history.
+
+```bash
+curl http://localhost:8000/api/v1/reviews
+```
+
+`rechecks` contains every basis-backed credential whose recomputed window has
+**zero total requests** (`status: "zero_requests"`) or whose combined 5xx ratio
+is strictly above the issuance-time limit (`status:
+"error_ratio_exceeded"`, equality still passes). Each item carries the
+issuance and recomputed request/5xx totals and every changed
+`(gateway, minute)` with its old/new revision **and** counts:
+
+```json
+{
+  "generated_at": "2026-12-07T04:32:40.123456+00:00",
+  "rechecks": [
+    {
+      "release_id": "review-demo-...-a",
+      "credential": "rc1_...",
+      "issued_at": "2026-12-07T04:32:20.123456+00:00",
+      "window": {"start": "2026-12-07T04:27:00Z", "end": "2026-12-07T04:31:00Z", "minutes": 5},
+      "max_error_ratio": "0.05",
+      "status": "error_ratio_exceeded",
+      "flagged": true,
+      "issued": {"total_requests": 10000, "total_errors": 100, "error_ratio": "0.01"},
+      "recomputed": {"total_requests": 10000, "total_errors": 540, "error_ratio": "0.054"},
+      "changes": [
+        {
+          "gateway_id": "gateway-a",
+          "minute": "2026-12-07T04:29:00Z",
+          "old_revision": 1,
+          "new_revision": 2,
+          "old_requests": 1000, "old_errors": 10,
+          "new_requests": 1000, "new_errors": 450
+        }
+      ],
+      "basis_slots": 10,
+      "expected_slots": 10
+    }
+  ],
+  "missing_review_data": [
+    {
+      "release_id": "legacy-release",
+      "credential": "rc1_...",
+      "issued_at": "2026-12-01T09:00:00+00:00",
+      "window": {"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T09:04:00Z", "minutes": 5},
+      "max_error_ratio": "0.05",
+      "total_requests": 8000,
+      "total_errors": 40,
+      "error_ratio": "0.005",
+      "reason": "review_basis_unavailable"
+    }
+  ],
+  "summary": {"credentials": 3, "reviewed": 2, "rechecks": 2, "missing_review_data": 1}
+}
+```
+
+Contract notes:
+
+- **Per-credential basis** — a new credential starts from the counts of each
+  window minute at issuance (`base_*`). Every later report with a strictly
+  higher revision that is successfully booked **while the minute is still
+  inside the retention horizon** is adopted (`rev_*`) into the basis of all
+  credentials covering that minute. One corrected report minute can therefore
+  update many credentials in one atomic transaction.
+- **Cleanup and restart safe** — the review reads `review_basis`, not the
+  prunable `reports` table. Deleting reports (retention prune or the
+  maintenance endpoint below) and restarting the process do not change the
+  list.
+- **No effect from expired/stale data** — a late supplement for a minute older
+  than the retention cutoff is booked and immediately pruned but never adopted
+  into a basis; equal/older revisions are rejected by the report logic.
+- **Atomicity and snapshot** — the report upsert, prune and all basis updates
+  commit in one `BEGIN IMMEDIATE` transaction; any failure rolls the whole
+  correction back. The list is built from one read transaction, so while a
+  correction is being ingested the entire list reflects either the
+  pre-commit or the post-commit state of that correction across all
+  credentials.
+- **Legacy credentials** — credentials issued before this feature was enabled
+  have no basis rows and appear under `missing_review_data`; `GET
+  /api/v1/clearances/{id}` and `POST /api/v1/credentials/verify` keep working
+  for them unchanged.
+- `GET /api/v1/reviews/{release_id}` returns the same recomputation for one
+  release (`review_data_available: false` plus the legacy block for
+  pre-feature credentials; `404` if no clearance exists).
+- `GET /api/v1/reviews/rechecks` is an alias of the list endpoint.
+
+A runnable walkthrough that grants two releases on one shared window, applies
+a shared hot correction, lists the findings, prunes the reports, re-lists,
+and then zeroes all slots to show the `zero_requests` condition:
+
+```bash
+python examples/review_demo.py http://localhost:8000
+```
+
+Ops cleanup endpoint used by that demo (and available to operators):
+
+```bash
+# Delete every report minute strictly before the given UTC minute boundary.
+curl -X POST http://localhost:8000/api/v1/maintenance/prune \
+  -H 'Content-Type: application/json' \
+  -d '{"before_minute": "2026-12-07T04:32:00Z"}'
+# {"deleted": 10, "mode": "explicit", "before_minute": "2026-12-07T04:32:00Z"}
+
+# Omit the body to prune with the configured REPORT_RETENTION_HOURS policy.
+curl -X POST http://localhost:8000/api/v1/maintenance/prune \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
 ## Local development
 
 ```bash
@@ -141,11 +268,12 @@ uvicorn app.main:app --reload
 
 ```
 app/config.py    environment settings and validation
-app/domain.py    minute windows, revisions, evaluation rules
-app/db.py        SQLite schema, atomic report/clearance writes, signing key
-app/service.py   waiting, atomic first-grant, credential signing
-app/api.py       HTTP schemas and endpoints
+app/domain.py    minute windows, revisions, evaluation rules, basis record
+app/db.py        SQLite schema, atomic report/clearance/basis writes, signing key
+app/review.py    issuance-window/threshold re-computation and change diffs
+app/service.py   waiting, atomic first-grant, credential signing, review list
+app/api.py       HTTP schemas and endpoints (reports, clearances, reviews, prune)
 app/main.py      app factory and /healthz
-tests/           domain, service and API tests (incl. concurrency/restart)
-examples/        runnable end-to-end demo
+tests/           domain, service, API and re-review tests (concurrency/restart/cleanup)
+examples/        runnable end-to-end and re-review demos
 ```

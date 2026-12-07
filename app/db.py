@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Iterator, Sequence
 
-from .domain import ReportRecord
+from .domain import ReportRecord, ReviewBasisRecord
 
 
 def to_iso(value: datetime) -> str:
@@ -66,6 +66,30 @@ CREATE TABLE IF NOT EXISTS clearances (
     gateway_ids      TEXT    NOT NULL,
     revisions        TEXT    NOT NULL
 );
+
+-- Per-credential re-review basis: one row per (credential, gateway, minute)
+-- covered by the issuance window. Base columns are the grant-time snapshot;
+-- rev columns track the newest accepted in-retention correction. Written in
+-- the same transaction as the clearance (grant) and as each report correction
+-- (ingest), so correction and review basis commit together.
+CREATE TABLE IF NOT EXISTS review_basis (
+    release_id     TEXT    NOT NULL,
+    gateway_id     TEXT    NOT NULL,
+    minute_start   INTEGER NOT NULL,
+    base_revision  INTEGER NOT NULL CHECK (base_revision >= 1),
+    base_requests  INTEGER NOT NULL CHECK (base_requests >= 0),
+    base_errors    INTEGER NOT NULL
+                   CHECK (base_errors >= 0 AND base_errors <= base_requests),
+    rev_revision   INTEGER NOT NULL CHECK (rev_revision >= 1),
+    rev_requests   INTEGER NOT NULL CHECK (rev_requests >= 0),
+    rev_errors     INTEGER NOT NULL
+                   CHECK (rev_errors >= 0 AND rev_errors <= rev_requests),
+    updated_at     TEXT    NOT NULL,
+    PRIMARY KEY (release_id, gateway_id, minute_start),
+    FOREIGN KEY (release_id) REFERENCES clearances(release_id)
+);
+CREATE INDEX IF NOT EXISTS idx_review_basis_slot
+    ON review_basis (gateway_id, minute_start);
 
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -246,12 +270,139 @@ class Database:
             for row in rows
         ]
 
-    def prune_reports(self, older_than_minute_start: int) -> int:
+    def prune_reports(
+        self, older_than_minute_start: int, connection: sqlite3.Connection | None = None
+    ) -> int:
+        if connection is None:
+            with self._connection() as connection:
+                cursor = connection.execute(
+                    "DELETE FROM reports WHERE minute_start < ?", (older_than_minute_start,)
+                )
+                return cursor.rowcount
+        cursor = connection.execute(
+            "DELETE FROM reports WHERE minute_start < ?", (older_than_minute_start,)
+        )
+        return cursor.rowcount
+
+    # -- review basis ------------------------------------------------------
+    def insert_review_basis(
+        self, rows: Sequence[ReviewBasisRecord], connection: sqlite3.Connection
+    ) -> None:
+        connection.executemany(
+            "INSERT INTO review_basis "
+            "(release_id, gateway_id, minute_start, base_revision, base_requests, "
+            "base_errors, rev_revision, rev_requests, rev_errors, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    row.release_id,
+                    row.gateway_id,
+                    row.minute_start,
+                    row.base_revision,
+                    row.base_requests,
+                    row.base_errors,
+                    row.rev_revision,
+                    row.rev_requests,
+                    row.rev_errors,
+                    row.updated_at,
+                )
+                for row in rows
+            ],
+        )
+
+    def adopt_review_basis(
+        self,
+        *,
+        gateway_id: str,
+        minute_start: int,
+        revision: int,
+        request_count: int,
+        error_count: int,
+        updated_at: str,
+        connection: sqlite3.Connection,
+    ) -> int:
+        """Adopt a newly accepted correction into every credential covering the slot.
+
+        Only rows whose adopted revision is still older than ``revision`` are
+        touched, so a stale/duplicate write can never move a basis backwards.
+        Returns the number of credential/slot rows updated (one report minute
+        can belong to many credentials).
+        """
+
+        cursor = connection.execute(
+            "UPDATE review_basis SET rev_revision = ?, rev_requests = ?, "
+            "rev_errors = ?, updated_at = ? "
+            "WHERE gateway_id = ? AND minute_start = ? AND rev_revision < ?",
+            (
+                revision,
+                request_count,
+                error_count,
+                updated_at,
+                gateway_id,
+                minute_start,
+                revision,
+            ),
+        )
+        return cursor.rowcount
+
+    @staticmethod
+    def _row_to_review_basis(row: sqlite3.Row) -> ReviewBasisRecord:
+        return ReviewBasisRecord(
+            release_id=row["release_id"],
+            gateway_id=row["gateway_id"],
+            minute_start=row["minute_start"],
+            base_revision=row["base_revision"],
+            base_requests=row["base_requests"],
+            base_errors=row["base_errors"],
+            rev_revision=row["rev_revision"],
+            rev_requests=row["rev_requests"],
+            rev_errors=row["rev_errors"],
+            updated_at=row["updated_at"],
+        )
+
+    def fetch_review_basis(
+        self, release_id: str | None = None, connection: sqlite3.Connection | None = None
+    ) -> list[ReviewBasisRecord]:
+        sql = (
+            "SELECT release_id, gateway_id, minute_start, base_revision, base_requests, "
+            "base_errors, rev_revision, rev_requests, rev_errors, updated_at "
+            "FROM review_basis"
+        )
+        params: list = []
+        if release_id is not None:
+            sql += " WHERE release_id = ?"
+            params.append(release_id)
+        sql += " ORDER BY release_id, minute_start, gateway_id"
+        if connection is None:
+            with self._connection() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        else:
+            rows = connection.execute(sql, params).fetchall()
+        return [self._row_to_review_basis(row) for row in rows]
+
+    def fetch_review_snapshot(self) -> tuple[list[dict], list[ReviewBasisRecord]]:
+        """Read all clearances and basis rows in one consistent snapshot.
+
+        A single deferred transaction gives the review list an all-or-nothing
+        view of any correction that commits atomically across every credential
+        sharing a report minute: the list can never mix pre- and
+        post-correction basis rows for the same report.
+        """
+
         with self._connection() as connection:
-            cursor = connection.execute(
-                "DELETE FROM reports WHERE minute_start < ?", (older_than_minute_start,)
-            )
-            return cursor.rowcount
+            connection.execute("BEGIN")
+            clearance_rows = connection.execute(
+                "SELECT * FROM clearances ORDER BY issued_at ASC, release_id ASC"
+            ).fetchall()
+            basis_rows = connection.execute(
+                "SELECT release_id, gateway_id, minute_start, base_revision, base_requests, "
+                "base_errors, rev_revision, rev_requests, rev_errors, updated_at "
+                "FROM review_basis ORDER BY release_id, minute_start, gateway_id"
+            ).fetchall()
+            connection.execute("COMMIT")
+            clearances = [self._row_to_clearance(row) for row in clearance_rows]
+            basis = [self._row_to_review_basis(row) for row in basis_rows]
+        return clearances, basis
 
     # -- clearances -------------------------------------------------------
     @staticmethod

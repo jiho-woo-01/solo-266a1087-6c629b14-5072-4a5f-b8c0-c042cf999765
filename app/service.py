@@ -11,14 +11,23 @@ from decimal import Decimal
 from typing import Callable, Sequence
 
 from .config import Settings
-from .db import ClearanceData, Database
+from .db import ClearanceData, Database, to_iso
 from .domain import (
     Evaluation,
     ReportRecord,
+    ReviewBasisRecord,
     evaluate,
     iso_minute,
     last_complete_minutes,
+    minute_start,
     utc_now,
+)
+from .review import (
+    LegacyReview,
+    ReviewItem,
+    ReviewReport,
+    build_legacy_review,
+    build_review_item,
 )
 
 
@@ -60,6 +69,16 @@ class ClearanceService:
         self._signing_key = self.db.ensure_signing_key()
 
     # -- reports ---------------------------------------------------------
+    def _now_iso(self) -> str:
+        return self.clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+    def _retention_cutoff(self) -> int:
+        """Epoch seconds before which reports are older than retention."""
+
+        return int(
+            (self.clock() - timedelta(hours=self.settings.report_retention_hours)).timestamp()
+        )
+
     def ingest(
         self,
         *,
@@ -87,23 +106,64 @@ class ClearanceService:
         if minute.timestamp() > self.clock().timestamp():
             raise InvalidReport("minute must not be in the future")
 
-        accepted, stored_revision = self.db.record_report(
-            gateway_id=gateway_id,
-            minute_start=int(minute.timestamp()),
-            revision=revision,
-            request_count=requests,
-            error_count=errors,
-            received_at=received_at or self.clock(),
-        )
-        if accepted:
-            self._prune()
+        minute_epoch = int(minute.timestamp())
+        received = received_at or self.clock()
+        received_iso = to_iso(received)
+        # A correction for a minute that has already aged past retention is an
+        # "expired supplement": it is booked into reports (and immediately
+        # pruned below) but must never move any credential's review basis.
+        cutoff = self._retention_cutoff()
+        within_retention = minute_epoch >= cutoff
+
+        # Report upsert, retention cleanup and review-basis adoption commit as
+        # one unit: a failure in any write rolls the correction back completely.
+        with self.db.transaction() as connection:
+            accepted, stored_revision = self.db.record_report(
+                gateway_id=gateway_id,
+                minute_start=minute_epoch,
+                revision=revision,
+                request_count=requests,
+                error_count=errors,
+                received_at=received,
+                connection=connection,
+            )
+            if accepted:
+                self.db.prune_reports(cutoff, connection=connection)
+                if within_retention:
+                    self.db.adopt_review_basis(
+                        gateway_id=gateway_id,
+                        minute_start=minute_epoch,
+                        revision=revision,
+                        request_count=requests,
+                        error_count=errors,
+                        updated_at=received_iso,
+                        connection=connection,
+                    )
         return accepted, stored_revision
 
-    def _prune(self) -> None:
-        keep_from = int(
-            (self.clock() - timedelta(hours=self.settings.report_retention_hours)).timestamp()
-        )
-        self.db.prune_reports(keep_from)
+    def prune_reports(
+        self, *, before_minute: datetime | None = None
+    ) -> tuple[int, str | None, str]:
+        """Ops maintenance: prune reports, either by explicit minute or retention.
+
+        Returns ``(deleted_count, cutoff_minute_iso, mode)``. The explicit
+        ``before_minute`` deletes every report minute strictly older than that
+        UTC boundary; with no argument the configured retention horizon is used.
+        """
+
+        if before_minute is not None:
+            if before_minute.tzinfo is None:
+                before_minute = before_minute.replace(tzinfo=timezone.utc)
+            boundary = minute_start(before_minute.astimezone(timezone.utc))
+            cutoff = boundary
+            mode = "explicit"
+            cutoff_label = iso_minute(cutoff)
+        else:
+            cutoff = self._retention_cutoff()
+            mode = "retention"
+            cutoff_label = None
+        deleted = self.db.prune_reports(cutoff)
+        return deleted, cutoff_label, mode
 
     # -- evaluation ------------------------------------------------------
     def evaluate_minutes(self, minutes: Sequence[int], connection=None) -> Evaluation:
@@ -304,6 +364,25 @@ class ClearanceService:
                 revisions=revisions,
             )
             self.db.insert_clearance(data, connection)
+            # Snapshot the exact counts/revisions the grant was evaluated on.
+            # This row set is the per-credential re-review starting point and
+            # is committed atomically with the credential itself.
+            basis_rows = [
+                ReviewBasisRecord(
+                    release_id=release_id,
+                    gateway_id=gm.gateway_id,
+                    minute_start=gm.minute_start,
+                    base_revision=gm.revision,
+                    base_requests=gm.request_count,
+                    base_errors=gm.error_count,
+                    rev_revision=gm.revision,
+                    rev_requests=gm.request_count,
+                    rev_errors=gm.error_count,
+                    updated_at=issued_at,
+                )
+                for gm in evaluation.gateway_minutes
+            ]
+            self.db.insert_review_basis(basis_rows, connection)
             return ClearanceOutcome(
                 release_id=release_id,
                 granted=True,
@@ -341,3 +420,45 @@ class ClearanceService:
             return False
         expected = self._sign(release_id, stored["issued_at"])
         return hmac.compare_digest(expected, credential)
+
+    # -- re-review -------------------------------------------------------
+    def list_reviews(self) -> ReviewReport:
+        """Build the whole re-review list from one consistent DB snapshot.
+
+        Returns every basis-backed credential item (callers filter on
+        ``rechecks``) plus credentials that predate the review basis and are
+        therefore listed as missing review data.
+        """
+
+        clearances, basis_rows = self.db.fetch_review_snapshot()
+        basis_by_release: dict[str, list[ReviewBasisRecord]] = {}
+        for row in basis_rows:
+            basis_by_release.setdefault(row.release_id, []).append(row)
+
+        items: list[ReviewItem] = []
+        missing: list[LegacyReview] = []
+        for clearance in clearances:
+            rows = basis_by_release.get(clearance["release_id"])
+            if not rows:
+                # Credential issued before the review feature existed: its
+                # original clearance/credential still work, but no per-minute
+                # counts were preserved, so it cannot be recomputed.
+                missing.append(build_legacy_review(clearance))
+            else:
+                items.append(build_review_item(clearance, rows))
+        return ReviewReport(
+            generated_at=self._now_iso(),
+            items=tuple(items),
+            missing=tuple(missing),
+        )
+
+    def review_one(self, release_id: str) -> ReviewItem | LegacyReview | None:
+        """Re-review a single release; ``None`` when no clearance exists."""
+
+        stored = self.db.get_clearance(release_id)
+        if stored is None:
+            return None
+        rows = self.db.fetch_review_basis(release_id)
+        if not rows:
+            return build_legacy_review(stored)
+        return build_review_item(stored, rows)
